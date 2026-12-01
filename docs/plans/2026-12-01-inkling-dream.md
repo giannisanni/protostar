@@ -73,3 +73,22 @@ but cannot inject a new fact. (2) Answers span several tokens and on-policy samp
 so later subwords are never supervised; teacher-sampled continuations (the day's text, no ground truth from us)
 fix that. Full arms, in order: fkl_gkd_w_filt (MAIN), fkl_gkd_w (no filters), raw, rkl_w_filt (Truffle-faithful).
 Bars B1, B2, B4 apply to MAIN; B3 = MAIN keeps >= 15pp more of A than fkl_gkd_w. One seed tonight.
+
+## RESULT (2026-12-01, seed 0, 60 facts/corpus, ceiling 100% every day, chance ~8% from the shared object pool)
+
+| arm | A learned | A after C (kept) | B after C | C | replay right n2/n3 | MMLU | val drift |
+|---|---|---|---|---|---|---|---|
+| fkl_gkd_w_filt (MAIN) | 71.7% | 63.3% (88.4%) | 90.0% | 98.3% | 75 / 86% | -20.6 pt | +0.657 |
+| fkl_gkd_w (no filters) | 61.7% | 56.7% (91.9%) | 85.0% | 96.7% | 68 / 83% | -1.2 pt | +0.165 |
+| raw (keeps the text) | 78.3% | 86.7% (111%) | 78.3% | 90.0% | (docs) | -0.6 pt | +0.377 |
+| rkl_w_filt (Truffle) | 33.3% | 40.0% (120%) | 48.3% | 68.3% | 42 / 52% | -8.6 pt | +0.669 |
+
+Bars (MAIN): B1 learned >= 50% of ceiling PASS (71.7). B2 kept >= 60% PASS (88.4). B3 filters >= +15pp over
+no-filter arm FAIL (+6.7pp on A's final recall; kept 88 vs 92%). B4 general ability FAIL (-20.6 pt MMLU, +0.66 nats).
+Readings: (1) GKD forward KL stores facts with no stored text at 26B (A 63% after two more nights, vs 87% when the
+text is kept and 40% for Truffle-style reverse KL). (2) Dreams are mostly right at this scale (75-86% vs 46% at
+134M), so the filters have little to remove (unstored never fired: the adapter-off base never guesses the same
+name) and add little. (3) Drift is the open problem: every arm fails B4's nats bar, and MAIN's MMLU collapsed on
+night 3 alone (val 2.67 -> 3.04) while the near-identical no-filter arm stayed at -1.2 pt: one seed, LoRA on all
+128 experts at lr 1e-4, no anchor. Next: an anchor (KL to the adapter-off base on general text, ~20% of steps),
+lower lr / attention-only or expert-sparse LoRA, and the eval gate with rollback that Truffle uses; then seeds.
