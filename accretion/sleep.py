@@ -41,7 +41,13 @@ def restore(sub, snap):
 
 def recall(model, sub, facts, probe_fn, enc, device, n_tok=6):
     """Fraction of `facts` whose object is produced from `probe_fn(fact)`."""
-    hits = 0
+    hits = recall_each(model, sub, facts, probe_fn, enc, device, n_tok)
+    return sum(hits) / max(len(facts), 1)
+
+
+def recall_each(model, sub, facts, probe_fn, enc, device, n_tok=6):
+    """Per-fact hit (bool) for `facts`."""
+    hits = []
     for f in facts:
         ids = torch.tensor([enc.encode(probe_fn(f))], device=device)
         with torch.no_grad():
@@ -49,8 +55,8 @@ def recall(model, sub, facts, probe_fn, enc, device, n_tok=6):
                 logits, _ = forward(model, sub, ids[:, -model.cfg.seq_len:])
                 ids = torch.cat([ids, logits[0, -1, :50257].argmax().view(1, 1)], 1)
         out = enc.decode(ids[0].tolist()[-n_tok:])
-        hits += _norm(f["object"]) in _norm(out)
-    return hits / max(len(facts), 1)
+        hits.append(_norm(f["object"]) in _norm(out))
+    return hits
 
 
 def consolidate(model, sub, new_facts, registry, val_loss_fn, probe_fn, enc,

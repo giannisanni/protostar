@@ -29,7 +29,7 @@ from accretion.bakeoff import forward  # noqa: E402
 from accretion.facts import make_facts, restructure  # noqa: E402
 from accretion.probe_ladder import LADDER  # noqa: E402
 from accretion.registry import KnowledgeRegistry  # noqa: E402
-from accretion.sleep import consolidate, recall  # noqa: E402
+from accretion.sleep import consolidate, recall, recall_each  # noqa: E402
 from accretion.varied import (make_varied_facts, varied_probe,  # noqa: E402
                               varied_restructure)
 from accretion.substrates import build_substrate  # noqa: E402
@@ -91,6 +91,9 @@ def main():
                     help="corpora from cuetune's TRAINING names (never the eval subjects); "
                          "for making realistic post-sleep substrates to tune against")
     ap.add_argument("--save-subs", default="", help="dir: save the substrate after every cycle")
+    ap.add_argument("--per-fact", action="store_true",
+                    help="write per_fact.jsonl: every fact's hit after every cycle, plus how "
+                         "popular (FineWeb row frequency) the table rows its doc writes are")
     ap.add_argument("--device", default="cuda:0")
     a = ap.parse_args()
 
@@ -104,7 +107,7 @@ def main():
     for p in model.parameters():
         p.requires_grad_(False)
 
-    tag = ("nogate" if a.no_gate else "gate") + (f"_frozen{a.freeze_after}" if a.freeze_after else "") + ("_varied" if a.varied else "") + (f"_replay{int(a.replay*100)}" if a.replay else "") + ("_adaptive" if a.adaptive_replay else "") + ("_dream" if a.dream else "") + ("_consensus" if a.consensus else "") + (f"_agree{a.replay_agree}" if a.replay_agree else "") + ("_stream" if a.day == "stream" else "") + ("_micro" if a.micro else "") + ("_ablate" if a.replay_ablate else "") + ("_flip" if a.replay_flip else "") + (f"_sparse{int(a.sparse*100)}" if a.sparse else "") + (f"_s{a.seed}" if a.seed else "")
+    tag = ("nogate" if a.no_gate else "gate") + (f"_frozen{a.freeze_after}" if a.freeze_after else "") + ("_varied" if a.varied else "") + (f"_replay{int(a.replay*100)}" if a.replay else "") + ("_adaptive" if a.adaptive_replay else "") + ("_dream" if a.dream else "") + ("_consensus" if a.consensus else "") + (f"_agree{a.replay_agree}" if a.replay_agree else "") + ("_stream" if a.day == "stream" else "") + ("_micro" if a.micro else "") + ("_ablate" if a.replay_ablate else "") + ("_flip" if a.replay_flip else "") + (f"_sparse{int(a.sparse*100)}" if a.sparse else "") + (f"_s{a.seed}" if a.seed else "") + ("_pf" if a.per_fact else "")
     out = Path(a.out) / tag
     out.mkdir(parents=True, exist_ok=True)
     registry = KnowledgeRegistry(out / "registry.jsonl")
@@ -152,12 +155,27 @@ def main():
           f"{a.facts_per_corpus} facts, {a.steps} steps/cycle ===", flush=True)
     base_val = val_loss_fn(None)
     bg = None
-    if a.sparse:  # background row usage: what ordinary text reads
+    if a.sparse or a.per_fact:  # background row usage: what ordinary text reads
         val.pos = 0
         bg = sub.row_counts([b[:1].to(a.device) for b, _ in zip(val.batches(), range(16))])
     print(f"backbone val (no substrate): {base_val:.4f}", flush=True)
 
     matrix = {n: {} for n in names}
+    pf = None
+    if a.per_fact:
+        import math
+        pf = open(out / "per_fact.jsonl", "w")
+        lbg = torch.log1p(bg)
+        for cname, cor in zip(names, corpora):
+            for f in cor:
+                ids = torch.tensor([enc.encode(f["doc"])], device=a.device)
+                rr = sub.rows(ids)
+                pop = torch.stack([lbg[t][r.flatten()] for t, r in enumerate(rr)])  # (tables, T)
+                pf.write(json.dumps({"kind": "fact", "corpus": cname, "subject": f["subject"],
+                                     "object": f["object"], "template": f.get("template"),
+                                     "pop_mean": round(pop.mean().item(), 4),
+                                     "pop_max": round(pop.max().item(), 4),
+                                     "pop_hot": round((pop > math.log1p(10)).float().mean().item(), 4)}) + "\n")
     history = {} if a.replay_flip else None  # subject -> last voted dream answer
     for i, (name, corpus) in enumerate(zip(names, corpora), start=1):
         bucket_only = bool(a.freeze_after) and i > a.freeze_after
@@ -202,6 +220,13 @@ def main():
             if j <= i:
                 matrix[pname][f"after_{name}"] = round(
                     recall(model, sub, pcorpus, probe_fn, enc, a.device), 4)
+        if pf:
+            for j, (pname, pcorpus) in enumerate(zip(names, corpora), start=1):
+                if j <= i:
+                    for f, h in zip(pcorpus, recall_each(model, sub, pcorpus, probe_fn, enc, a.device)):
+                        pf.write(json.dumps({"kind": "hit", "after": name, "corpus": pname,
+                                             "subject": f["subject"], "hit": bool(h)}) + "\n")
+            pf.flush()
         print(f"  retention matrix so far: "
               f"{json.dumps({k: v for k, v in matrix.items() if v})}", flush=True)
 
