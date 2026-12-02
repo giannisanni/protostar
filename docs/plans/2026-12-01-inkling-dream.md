@@ -92,3 +92,34 @@ name) and add little. (3) Drift is the open problem: every arm fails B4's nats b
 night 3 alone (val 2.67 -> 3.04) while the near-identical no-filter arm stayed at -1.2 pt: one seed, LoRA on all
 128 experts at lr 1e-4, no anchor. Next: an anchor (KL to the adapter-off base on general text, ~20% of steps),
 lower lr / attention-only or expert-sparse LoRA, and the eval gate with rollback that Truffle uses; then seeds.
+
+## Round 2: drift (PRE-REGISTERED 2026-12-02, before launch)
+
+MAIN (fkl_gkd_w_filt) + anchor (20% of steps: KL(base || student) on FineWeb TRAIN text, 256 tok, last 128
+positions) + gate (roll the night back if MMLU-500 drops > 2 pt, ~1 SE). Configs: `_anchor` (LoRA attention +
+all experts, as round 1) and `_anchor_attn` (attention only). Seeds 0 and 1. lr 1e-4, r 16 unchanged.
+Bars, per config, mean of the 2 seeds: E1 final MMLU >= base - 1 pt; E2 final val drift <= 0.05 nats;
+E3 corpus A after C >= 50%. Rollbacks reported per night (a gate that rejects everything passes E1/E2 and fails E3).
+Round 2 note (2026-12-01 19:55): `_anchor` (full LoRA) OOMed on GPU 1 in its first anchor step, both seeds; rerun
+queued after the attention-only runs with the anchor shortened to 128 tokens (last 64 positions). Same bars.
+Round 2 note 2 (22:45): the 128-token anchor still OOMed GPU 1 (both seeds). `_anchor` now trains on GPUs 0,1,2
+(device_map auto, the 4060 Ti is free) with the anchor back at the pre-registered 256 tok / 128 positions.
+Placement only; the maths is unchanged. Attention-only results (both seeds, 2 GPUs): MMLU +0.8 / -1.4 pt,
+drift +0.017 / +0.015, A after C 16.7 / 28.3% (mean 22.5%), no rollbacks: E1 PASS, E2 PASS, E3 FAIL.
+
+## Round 2 RESULT (2026-12-02)
+
+| config | seed | A learned | A after C (kept) | B after C | C | replay right n2/n3 | MMLU (base 77.6/77.8) | val drift | rollbacks |
+|---|---|---|---|---|---|---|---|---|---|
+| _anchor_attn | 0 | 28.3% | 16.7% (59%) | 63.3% | 80.0% | 33 / 53% | +0.8 pt | +0.017 | 0 |
+| _anchor_attn | 1 | 40.0% | 28.3% (71%) | | | 40 / 62% | -1.4 pt | +0.015 | 0 |
+| _anchor (full) | 0 | 41.7% | 30.0% (72%) | 83.3% | 100% | 37 / 66% | -1.0 pt | -0.000 | 0 |
+| _anchor (full) | 1 | 81.7% | 70.0% (86%) | 88.3% | 90.0% | 83 / 85% | +1.0 pt | +0.001 | 0 |
+
+Bars (mean of 2 seeds). `_anchor_attn`: E1 PASS (-0.3 pt), E2 PASS (+0.016), E3 FAIL (22.5%).
+`_anchor`: E1 PASS (0.0 pt), E2 PASS (+0.0005 nats), E3 PASS at the bar exactly (50.0%), no rollbacks.
+Readings: the anchor fixes drift completely (round 1 MAIN: -20.6 pt / +0.66 nats -> 0.0 pt / +0.0005) with the
+full LoRA still learning new days at 90-100%. Day-1 learning varies hugely between seeds (42 vs 82%), and what is
+learned on night 1 then holds (kept 72 / 86%), so the weak spot is first-night storage, not later forgetting.
+Two seeds cannot separate an anchor effect on night 1 from seed variance. Next: seeds 2-3 of `_anchor`, and a
+night-1-without-anchor arm, before any claim.

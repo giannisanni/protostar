@@ -62,12 +62,12 @@ class _null:
         return False
 
 
-def load(model_dir, r):
+def load(model_dir, r, attn_only=False):
     from unsloth import FastModel
     model, tok = FastModel.from_pretrained(model_name=model_dir, max_seq_length=8192,
                                            load_in_4bit=True, device_map="auto")
     model = FastModel.get_peft_model(model, finetune_vision_layers=False, finetune_language_layers=True,
-                                     finetune_attention_modules=True, finetune_mlp_modules=True,
+                                     finetune_attention_modules=True, finetune_mlp_modules=not attn_only,
                                      r=r, lora_alpha=r, lora_dropout=0, bias="none",
                                      use_gradient_checkpointing="unsloth", random_state=3407)
     tok = getattr(tok, "tokenizer", tok)  # a multimodal processor: text calls go to its tokenizer
@@ -165,6 +165,18 @@ def sft_loss(model, tok, prompt, target):
     return torch.nn.functional.cross_entropy(logits, lab, ignore_index=-100)
 
 
+def anchor_loss(model, tok, text, n_tok=256, keep=128):
+    """KL(base || student) on ordinary text: holds the adapter near the untouched model where facts aren't."""
+    import torch
+    ids = tok(text, return_tensors="pt", add_special_tokens=False).input_ids[:, :n_tok].to(dev(model))
+    V = vocab_n(model)
+    with torch.no_grad(), model.disable_adapter():
+        lt = model(input_ids=ids, logits_to_keep=keep).logits[0, :, :V].float()
+    ls = model(input_ids=ids, logits_to_keep=keep).logits[0, :, :V].float()
+    lpt, lps = torch.log_softmax(lt, -1), torch.log_softmax(ls, -1)
+    return (lpt.exp() * (lpt - lps)).sum(-1).mean()
+
+
 def val_nll(model, tok, texts, adapter=True, max_tok=512):
     import torch
     tot = n = 0
@@ -196,7 +208,7 @@ def mmlu(model, tok, qs, adapter=True):
 
 def run_arm(a):
     import torch
-    out = RUNS / f"{a.arm}_s{a.seed}"
+    out = RUNS / f"{a.arm}{a.tag}_s{a.seed}"
     out.mkdir(parents=True, exist_ok=True)
     log = open(out / "log.txt", "a")
 
@@ -208,7 +220,8 @@ def run_arm(a):
 
     random.seed(a.seed)
     torch.manual_seed(a.seed)
-    model, tok = load(a.model, a.r)
+    model, tok = load(a.model, a.r, attn_only=a.attn_only)
+    anchor_text = json.load(open(RUNS / "anchortext.json")) if a.anchor else []
     corpora = [make_facts(a.facts, seed=100 + i) for i in range(3)]
     k = a.seed % 3
     corpora = corpora[k:] + corpora[:k]
@@ -217,7 +230,7 @@ def run_arm(a):
     qs = [json.loads(x) for x in open(RUNS / "mmlu500.jsonl")]
     base_val = val_nll(model, tok, valtext, adapter=False)
     base_mmlu = mmlu(model, tok, qs, adapter=False)
-    say(f"=== arm {a.arm} seed {a.seed}: base val nll {base_val:.4f}, base mmlu {base_mmlu:.1%}")
+    say(f"=== arm {a.arm}{a.tag} seed {a.seed} (anchor {a.anchor}, attn_only {a.attn_only}, gate {a.gate} pt): base val nll {base_val:.4f}, base mmlu {base_mmlu:.1%}")
     pf = open(out / "per_fact.jsonl", "w")
     opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=a.lr)
     filt = a.arm.endswith("_filt")
@@ -257,7 +270,9 @@ def run_arm(a):
         random.shuffle(new)
         n_rep = int(len(new) * a.replay / (1 - a.replay)) if (pool or (prior and a.arm == "raw")) else 0
         steps = [("new", x) for x in new] + [("rep", None)] * n_rep
+        steps += [("anc", None)] * int(len(steps) * a.anchor / (1 - a.anchor)) if a.anchor else []
         random.shuffle(steps)
+        snap = {n: p.detach().to("cpu", copy=True) for n, p in model.named_parameters() if p.requires_grad}
         model.train()
         kls = []
         for kind, x in steps:
@@ -270,6 +285,8 @@ def run_arm(a):
                                        direction="fkl" if a.arm.startswith("fkl") else "rkl",
                                        onpolicy=random.random() < (a.onpolicy if "gkd" in a.arm else 1.0))
                     kls.append(kl.mean().item())
+            elif kind == "anc":
+                loss = anchor_loss(model, tok, random.choice(anchor_text))
             else:
                 if a.arm == "raw":
                     loss = sft_loss(model, tok, "", random.choice(prior)["doc"])
@@ -282,6 +299,18 @@ def run_arm(a):
         if kls:
             q = max(1, len(kls) // 10)
             say(f"[night {i}] mean KL first 10% {sum(kls[:q]) / q:.3f} -> last 10% {sum(kls[-q:]) / q:.3f}")
+        if a.gate:  # Truffle-style eval gate: reject tonight's adapter if general ability fell too far
+            m_night = mmlu(model, tok, qs)
+            if m_night < base_mmlu - a.gate / 100:
+                with torch.no_grad():
+                    for n, p in model.named_parameters():
+                        if n in snap:
+                            p.copy_(snap[n].to(p.device))
+                opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=a.lr)
+                say(f"[night {i}] ROLLBACK: mmlu {m_night:.1%} < base {base_mmlu:.1%} - {a.gate} pt")
+            else:
+                say(f"[night {i}] gate ok: mmlu {m_night:.1%}")
+        del snap
         # the morning: re-probe every corpus seen so far, record tonight's votes for the flip filter
         if filt:
             seen = [f for c in corpora[:i] for f in c]
@@ -341,6 +370,10 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--facts", type=int, default=60)
     ap.add_argument("--replay", type=float, default=0.3)
+    ap.add_argument("--anchor", type=float, default=0.0, help="fraction of steps that are KL-to-base on FineWeb")
+    ap.add_argument("--attn-only", action="store_true", help="LoRA on attention only (no expert weights)")
+    ap.add_argument("--gate", type=float, default=0.0, help="roll a night back if MMLU drops more than this many points")
+    ap.add_argument("--tag", default="")
     ap.add_argument("--onpolicy", type=float, default=0.5, help="gkd arms: fraction of student-sampled steps")
     ap.add_argument("--steps", type=int, default=10)
     ap.add_argument("--r", type=int, default=16)
